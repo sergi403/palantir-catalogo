@@ -1,0 +1,91 @@
+"""Reconstruye la base pública y genera un parche acumulativo compatible con Palantir 3.3.11."""
+import base64
+import gzip
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import tempfile
+from contextlib import closing
+from pathlib import Path
+
+from catalog import update
+from discovery import save_source
+
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = ROOT / 'base/catalogo-inicial.sqlite.gz'
+PATCH = ROOT / 'moria_3_3_11.up0001'
+TABLES = {'pelis':'tmdb','series':'tmdb','enlaces_pelis':'link','enlaces_series':'link'}
+
+
+def encode(sql):
+    b = base64.b64encode(sql.encode('utf-8'))
+    n = len(b)//4
+    return b[:n][::-1]+b[n:][::-1]
+
+
+def decode(b):
+    n = len(b)//4
+    return base64.b64decode(b[:n][::-1]+b[n:][::-1],validate=True).decode('utf-8')
+
+
+def compress(source,destination):
+    with source.open('rb') as inp, destination.open('wb') as out:
+        with gzip.GzipFile(filename='',mode='wb',fileobj=out,mtime=0) as compressed:
+            shutil.copyfileobj(inp,compressed)
+
+
+def delta(current, original):
+    statements = ['BEGIN TRANSACTION;']
+    with closing(sqlite3.connect(current.as_uri()+'?mode=ro',uri=True)) as db:
+        db.execute('ATTACH DATABASE ? AS anterior',(original.as_uri()+'?mode=ro',))
+        for table,key in TABLES.items():
+            columns = [r[1] for r in db.execute('PRAGMA table_info('+table+')')]
+            values = ','.join('quote(c."'+col+'")' for col in columns)
+            sql = ('SELECT '+values+' FROM main.'+table+' c WHERE NOT EXISTS (SELECT 1 FROM anterior.'+
+                   table+' p WHERE p.'+key+'=c.'+key+') ORDER BY c.'+key)
+            for record in db.execute(sql):
+                statements.append('INSERT OR IGNORE INTO '+table+'('+','.join(columns)+') VALUES ('+','.join(record)+');')
+    return '\n'.join(statements+['COMMIT;',''])
+
+
+def build():
+    output = ROOT/'dist'
+    output.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        original, current = tmp/'inicial.sqlite',tmp/'actual.sqlite'
+        with gzip.open(BASE,'rb') as inp, original.open('wb') as out:
+            shutil.copyfileobj(inp,out)
+        shutil.copyfile(original,current)
+        with closing(sqlite3.connect(current)) as db:
+            db.executescript(decode(PATCH.read_bytes()))
+            if db.execute('SELECT count(*) FROM keys').fetchone()[0]:
+                raise ValueError('La base pública contiene claves')
+        profile = tmp/'perfil'
+        profile.mkdir()
+        cfg = json.loads((ROOT/'fuentes.json').read_text('utf-8'))
+        (profile/'carpetas.txt').write_text('\n'.join(cfg['carpetas']),encoding='utf-8')
+        for address in cfg['publicaciones']:
+            save_source(profile,address)
+        if os.environ.get('ALLDEBRID_API_KEY'):
+            (profile/'consultar-alldebrid').touch()
+        results = update(current,profile)
+        print(json.dumps(results,ensure_ascii=False))
+        if results['errores']:
+            raise RuntimeError('Fuentes incompletas; se conserva la publicación anterior')
+        content = encode(delta(current,original))
+        if content != PATCH.read_bytes():
+            PATCH.write_bytes(content)
+        with closing(sqlite3.connect(current)) as db:
+            if db.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                raise ValueError('Error de integridad')
+        compress(current,output/'catalogo.sqlite.gz')
+        digest = hashlib.sha256(BASE.read_bytes()+content).hexdigest()[:16]
+        (output/'etiqueta').write_text('catalogo-'+digest,encoding='ascii')
+
+
+if __name__=='__main__':
+    build()
