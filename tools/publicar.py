@@ -61,9 +61,13 @@ def build():
             shutil.copyfileobj(inp,out)
         shutil.copyfile(original,current)
         with closing(sqlite3.connect(current)) as db:
-            db.executescript(decode(PATCH.read_bytes()))
+            patches = sorted(ROOT.glob('moria_3_3_11.up[0-9][0-9][0-9][0-9]'))
+            for patch in patches:
+                db.executescript(decode(patch.read_bytes()))
             if db.execute('SELECT count(*) FROM keys').fetchone()[0]:
                 raise ValueError('La base pública contiene claves')
+        previous = tmp/'anterior.sqlite'
+        shutil.copyfile(current,previous)
         profile = tmp/'perfil'
         profile.mkdir()
         cfg = json.loads((ROOT/'fuentes.json').read_text('utf-8'))
@@ -76,14 +80,21 @@ def build():
         print(json.dumps(results,ensure_ascii=False))
         if results['errores']:
             raise RuntimeError('Fuentes incompletas; se conserva la publicación anterior')
-        content = encode(delta(current,original))
-        if content != PATCH.read_bytes():
-            PATCH.write_bytes(content)
+        additions = delta(current,previous)
+        if additions != 'BEGIN TRANSACTION;\nCOMMIT;\n':
+            index = int(patches[-1].suffix[3:])+1 if patches else 1
+            new_patch = ROOT / ('moria_3_3_11.up%04d' % index)
+            with new_patch.open('xb') as patchfile:
+                patchfile.write(encode(additions))
+            patches.append(new_patch)
         with closing(sqlite3.connect(current)) as db:
             if db.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                 raise ValueError('Error de integridad')
         compress(current,output/'catalogo.sqlite.gz')
-        digest = hashlib.sha256(BASE.read_bytes()+content).hexdigest()[:16]
+        signature = hashlib.sha256(BASE.read_bytes())
+        for patch in patches:
+            signature.update(patch.read_bytes())
+        digest = signature.hexdigest()[:16]
         (output/'etiqueta').write_text('catalogo-'+digest,encoding='ascii')
 
 
