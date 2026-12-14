@@ -175,7 +175,7 @@ def update(catalog, data, day=None):
         for path,country in [('schedule','ES'),('schedule','US'),('schedule/web','')]:
             key = path+country
             row = db.execute('SELECT valor FROM novedades.controles WHERE clave=?',(key,)).fetchone()
-            start = max(day-dt.timedelta(days=7),dt.date.fromisoformat(row[0])) if row else day-dt.timedelta(days=2)
+            start = max(day-dt.timedelta(days=7),dt.date.fromisoformat(row[0])) if row else day-dt.timedelta(days=7)
             for i in range((day-start).days+1):
                 date = (start+dt.timedelta(days=i)).isoformat()
                 before = len(errors)

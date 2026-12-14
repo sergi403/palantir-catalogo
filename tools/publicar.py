@@ -1,5 +1,6 @@
 """Reconstruye la base pública y genera un parche acumulativo compatible con Palantir 3.3.11."""
 import base64
+import datetime as dt
 import gzip
 import hashlib
 import json
@@ -12,6 +13,7 @@ from pathlib import Path
 
 from catalog import update
 from discovery import save_source
+import torrents
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,11 +43,17 @@ def delta(current, original):
     statements = ['BEGIN TRANSACTION;']
     with closing(sqlite3.connect(current.as_uri()+'?mode=ro',uri=True)) as db:
         db.execute('ATTACH DATABASE ? AS anterior',(original.as_uri()+'?mode=ro',))
-        for table,key in TABLES.items():
+        if not db.execute("SELECT 1 FROM anterior.sqlite_master WHERE type='table' AND name='torrents_es'").fetchone():
+            statements.append(torrents.SCHEMA + ';')
+        tables = {**TABLES, 'torrents_es': 'tipo,tmdb,temporada,episodio,magnet,archivo'}
+        for table,key in tables.items():
             columns = [r[1] for r in db.execute('PRAGMA table_info('+table+')')]
             values = ','.join('quote(c."'+col+'")' for col in columns)
-            sql = ('SELECT '+values+' FROM main.'+table+' c WHERE NOT EXISTS (SELECT 1 FROM anterior.'+
-                   table+' p WHERE p.'+key+'=c.'+key+') ORDER BY c.'+key)
+            sql = 'SELECT '+values+' FROM main.'+table+' c'
+            if db.execute("SELECT 1 FROM anterior.sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                match = ' AND '.join('p.'+field+'=c.'+field for field in key.split(','))
+                sql += ' WHERE NOT EXISTS (SELECT 1 FROM anterior.'+table+' p WHERE '+match+')'
+            sql += ' ORDER BY '+key
             for record in db.execute(sql):
                 statements.append('INSERT OR IGNORE INTO '+table+'('+','.join(columns)+') VALUES ('+','.join(record)+');')
     return '\n'.join(statements+['COMMIT;',''])
@@ -76,10 +84,12 @@ def build():
             save_source(profile,address)
         if os.environ.get('ALLDEBRID_API_KEY'):
             (profile/'consultar-alldebrid').touch()
-        results = update(current,profile)
+        day = dt.date.today()
+        results = update(current,profile,day)
         print(json.dumps(results,ensure_ascii=False))
         if results['errores']:
             raise RuntimeError('Fuentes incompletas; se conserva la publicación anterior')
+        torrents.collect(current,profile,day)
         additions = delta(current,previous)
         if additions != 'BEGIN TRANSACTION;\nCOMMIT;\n':
             index = int(patches[-1].suffix[3:])+1 if patches else 1
